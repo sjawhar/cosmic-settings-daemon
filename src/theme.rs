@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
 use chrono::{DateTime, Days, Local};
-use cosmic::{config::CosmicTk, theme::CosmicTheme};
+use cosmic::config::CosmicTk;
+use cosmic::theme::CosmicTheme;
 use cosmic_config::CosmicConfigEntry;
 use cosmic_theme::{Theme, ThemeMode};
 
@@ -123,8 +124,7 @@ impl SunriseSunset {
 
 pub async fn watch_theme(
     theme_mode_rx: &mut tokio::sync::mpsc::Receiver<ThemeMsg>,
-    cleanup_tx: tokio::sync::mpsc::Sender<()>,
-    mut sigterm_rx: tokio::sync::broadcast::Receiver<()>,
+    theme_cancel_rx: &mut tokio::sync::mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     let mut override_until_next = false;
 
@@ -144,11 +144,11 @@ pub async fn watch_theme(
         Ok(t) => t,
         Err((errs, t)) => {
             for why in errs {
-                if let cosmic_config::Error::GetKey(_, err) = &why {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        // No system default config installed; don't error
-                        continue;
-                    }
+                if let cosmic_config::Error::GetKey(_, err) = &why
+                    && err.kind() == std::io::ErrorKind::NotFound
+                {
+                    // No system default config installed; don't error
+                    continue;
                 }
                 log::error!("{why}");
             }
@@ -157,10 +157,16 @@ pub async fn watch_theme(
     };
 
     set_gnome_button_layout(tk.show_maximize, tk.show_minimize);
-    set_gnome_icon_theme(tk.icon_theme.clone());
 
     let light_helper = CosmicTheme::light_config()?;
     let dark_helper = CosmicTheme::dark_config()?;
+
+    let theme = load_theme(if theme_mode.is_dark {
+        &dark_helper
+    } else {
+        &light_helper
+    });
+    set_gnome_theme_look(&theme);
 
     if tk.apply_theme_global {
         // Write the exports for both themes in case they have changed in the meantime
@@ -194,10 +200,8 @@ pub async fn watch_theme(
         }
 
         set_gnome_desktop_interface(theme_mode.is_dark);
-    } else {
-        if let Err(err) = Theme::reset_exports() {
-            log::error!("Failed to reset the cosmic theme exports. {err:?}");
-        }
+    } else if let Err(err) = Theme::reset_exports() {
+        log::error!("Failed to reset the cosmic theme exports. {err:?}");
     }
 
     // TODO allow preference for config file instead?
@@ -214,7 +218,7 @@ pub async fn watch_theme(
     let mut sunrise_sunset: Option<SunriseSunset> = None;
     loop {
         let sunset_deadline =
-            if let Some(Some(s)) = theme_mode.auto_switch.then(|| sunrise_sunset.as_mut()) {
+            if let Some(Some(s)) = theme_mode.auto_switch.then_some(sunrise_sunset.as_mut()) {
                 Some(s.update_next()?)
             } else {
                 None
@@ -231,12 +235,10 @@ pub async fn watch_theme(
         };
 
         tokio::select! {
-            _ = sigterm_rx.recv() => {
-                if let Err(err) = Theme::reset_exports() {
-                    log::error!("Failed to reset the cosmic theme exports. {err:?}");
-                }
-                cleanup_tx.send(()).await.unwrap();
+            _ = theme_cancel_rx.recv() => {
+                return Ok(());
             }
+
             changes = theme_mode_rx.recv() => {
                 let Some(changes) = changes else {
                     bail!("Theme mode changes failed");
@@ -252,11 +254,7 @@ pub async fn watch_theme(
                             log::error!("Error updating the theme mode {err:?}");
                         }
 
-                        if sunrise_sunset.as_ref().is_some_and(|s| s.is_dark().is_ok_and(|s_is_dark| s_is_dark != theme_mode.is_dark)) {
-                            override_until_next = true;
-                        } else {
-                            override_until_next = false;
-                        }
+                        override_until_next = sunrise_sunset.as_ref().is_some_and(|s| s.is_dark().is_ok_and(|s_is_dark| s_is_dark != theme_mode.is_dark));
 
                         if theme_mode.auto_switch && !auto_switch_prev {
                             let Some(is_dark) = sunrise_sunset.as_ref().and_then(|s| s.is_dark().ok()) else {
@@ -268,21 +266,14 @@ pub async fn watch_theme(
                             }
                         }
 
-                        if tk.apply_theme_global {
-                            let theme = match if theme_mode.is_dark {
-                                Theme::get_entry(&dark_helper)
-                            } else {
-                                Theme::get_entry(&light_helper)
-                            } {
-                                Ok(t) => t,
-                                Err((errs, t)) => {
-                                    for err in errs {
-                                        log::error!("{err}");
-                                    }
-                                    t
-                                }
-                            };
+                        let theme = load_theme(if theme_mode.is_dark {
+                            &dark_helper
+                        } else {
+                            &light_helper
+                        });
+                        set_gnome_theme_look(&theme);
 
+                        if tk.apply_theme_global {
                             if let Err(err) = theme.apply_exports() {
                                 log::error!("Failed to apply COSMIC theme exports. {err:?}");
                             }
@@ -295,10 +286,6 @@ pub async fn watch_theme(
 
                         for err in errs {
                             log::error!("Error updating the theme toolkit config {err:?}");
-                        }
-
-                        if changes.contains(&"icon_theme") {
-                            set_gnome_icon_theme(tk.icon_theme.clone());
                         }
 
                         if changes.contains(&"show_maximize") || changes.contains(&"show_minimize") {
@@ -339,10 +326,8 @@ pub async fn watch_theme(
                             }
 
                             set_gnome_desktop_interface(theme_mode.is_dark);
-                        } else {
-                            if let Err(err) = Theme::reset_exports() {
-                                log::error!("Failed to reset the cosmic theme exports. {err:?}");
-                            }
+                        } else if let Err(err) = Theme::reset_exports() {
+                            log::error!("Failed to reset the cosmic theme exports. {err:?}");
                         }
                     },
                     ThemeMsg::Theme(is_dark) => {
@@ -359,6 +344,9 @@ pub async fn watch_theme(
                                     t
                                 },
                             };
+                        if theme_mode.is_dark == is_dark {
+                            set_gnome_theme_look(&t);
+                        }
                         if tk.apply_theme_global {
                             if let Err(err) = t.write_exports() {
                                 log::error!("Failed to write COSMIC theme exports. {err:?}");
@@ -372,11 +360,10 @@ pub async fn watch_theme(
                                     t
                                 },
                             };
-                            if theme_mode.is_dark == is_dark {
-                                if let Err(err) = t.apply_exports() {
+                            if theme_mode.is_dark == is_dark
+                                && let Err(err) = t.apply_exports() {
                                     log::error!("Failed to apply COSMIC theme exports. {err:?}");
                                 }
-                            }
 
                             set_gnome_desktop_interface(theme_mode.is_dark);
                         }
@@ -398,6 +385,11 @@ pub async fn watch_theme(
                 if let Err(err) = theme_mode.set_is_dark(&helper, is_dark) {
                     log::error!("Failed to update theme mode {err:?}");
                 }
+                set_gnome_theme_look(&load_theme(if theme_mode.is_dark {
+                    &dark_helper
+                } else {
+                    &light_helper
+                }));
                 if tk.apply_theme_global {
                     let theme = match if theme_mode.is_dark {
                         Theme::get_entry(&dark_helper)
@@ -461,6 +453,11 @@ pub async fn watch_theme(
                 if let Err(err) = theme_mode.set_is_dark(&helper, is_dark) {
                     log::error!("Failed to update theme mode {err:?}");
                 }
+                set_gnome_theme_look(&load_theme(if theme_mode.is_dark {
+                    &dark_helper
+                } else {
+                    &light_helper
+                }));
                 if tk.apply_theme_global {
                     let theme = match if theme_mode.is_dark {
                         Theme::get_entry(&dark_helper)
@@ -528,6 +525,11 @@ pub async fn watch_theme(
                         continue;
                     }
 
+                    set_gnome_theme_look(&load_theme(if theme_mode.is_dark {
+                        &dark_helper
+                    } else {
+                        &light_helper
+                    }));
                     if tk.apply_theme_global {
                         let theme = match if theme_mode.is_dark {
                             Theme::get_entry(&dark_helper)
@@ -555,6 +557,24 @@ pub async fn watch_theme(
     }
 }
 
+fn load_theme(helper: &cosmic_config::Config) -> Theme {
+    match Theme::get_entry(helper) {
+        Ok(theme) => theme,
+        Err((errs, theme)) => {
+            for why in errs {
+                log::error!("{why}");
+            }
+            theme
+        }
+    }
+}
+
+fn set_gnome_theme_look(theme: &Theme) {
+    set_gnome_icon_theme(theme.icon_theme.clone());
+    set_gnome_font_name(theme.font.family.clone(), "font-name");
+    set_gnome_font_name(theme.mono_font.family.clone(), "monospace-font-name");
+}
+
 fn set_gnome_button_layout(show_maximize: bool, show_minimize: bool) {
     tokio::spawn(async move {
         let layout = match (show_maximize, show_minimize) {
@@ -565,7 +585,7 @@ fn set_gnome_button_layout(show_maximize: bool, show_minimize: bool) {
         };
 
         let _res = tokio::process::Command::new("gsettings")
-            .args(&[
+            .args([
                 "set",
                 "org.gnome.desktop.wm.preferences",
                 "button-layout",
@@ -589,7 +609,7 @@ fn set_gnome_desktop_interface(is_dark: bool) {
 
     tokio::spawn(async {
         let _res = tokio::process::Command::new("gsettings")
-            .args(&[
+            .args([
                 "set",
                 "org.gnome.desktop.interface",
                 "color-scheme",
@@ -602,7 +622,7 @@ fn set_gnome_desktop_interface(is_dark: bool) {
     if Path::new(adw_theme_path).exists() {
         tokio::spawn(async {
             let _res = tokio::process::Command::new("gsettings")
-                .args(&["set", "org.gnome.desktop.interface", "gtk-theme", adw_theme])
+                .args(["set", "org.gnome.desktop.interface", "gtk-theme", adw_theme])
                 .status()
                 .await;
         });
@@ -612,7 +632,7 @@ fn set_gnome_desktop_interface(is_dark: bool) {
 fn set_gnome_icon_theme(theme: String) {
     tokio::spawn(async move {
         let _res = tokio::process::Command::new("gsettings")
-            .args(&[
+            .args([
                 "set",
                 "org.gnome.desktop.interface",
                 "icon-theme",
@@ -623,15 +643,67 @@ fn set_gnome_icon_theme(theme: String) {
     });
 }
 
+fn set_gnome_font_name(family: String, font_key: &str) {
+    let font_key = font_key.to_owned();
+
+    tokio::spawn(async move {
+        // Retrieve the current font size for the given GNOME font key. Omitting
+        // this may break apps that expect a full Pango font description like
+        // VTE terminals.
+        let size = get_gnome_font_size(&font_key).await;
+        let font_name = format!("{family} {size}");
+
+        let _res = tokio::process::Command::new("gsettings")
+            .args([
+                "set",
+                "org.gnome.desktop.interface",
+                &font_key,
+                font_name.as_str(),
+            ])
+            .status()
+            .await;
+    });
+}
+
+async fn get_gnome_font_size(key: &str) -> String {
+    let current = tokio::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", key])
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+
+    current
+        .as_deref()
+        .and_then(font_description_size)
+        // Fallback to default COSMIC text/interface font size (14px) converted
+        // to Pango points at 96 DPI.
+        .unwrap_or("10.5")
+        .to_owned()
+}
+
+fn font_description_size(description: &str) -> Option<&str> {
+    let (_, size) = description.trim().rsplit_once(' ')?;
+    let number = size.strip_suffix("px").unwrap_or(size);
+    let value: f64 = number.parse().ok()?;
+
+    (value.is_finite() && value > 0.0).then_some(size)
+}
+
 fn set_flatpak_overrides() {
-    let paths_to_expose = vec![
-        "xdg-config/gtk-4.0:ro",
-        "xdg-config/gtk-3.0:ro",
-        "xdg-config/kdeglobals:ro",
-        "xdg-data/color-schemes:ro",
-    ];
+    let paths_to_expose = vec!["xdg-config/gtk-4.0:ro", "xdg-config/gtk-3.0:ro"];
 
     tokio::spawn(async {
+        // Unset incorrectly-defined platform theme.
+        if let Some(mut overrides_path) = std::env::home_dir() {
+            overrides_path = overrides_path.join(".local/share/flatpak/overrides/global");
+            if let Ok(mut overrides) = tokio::fs::read_to_string(&overrides_path).await {
+                overrides = overrides.replace("\nQT_QPA_PLATFORMTHEME=kde", "");
+                _ = tokio::fs::write(&overrides_path, overrides.as_bytes()).await;
+            }
+        }
+
         for path in paths_to_expose {
             _ = tokio::process::Command::new("flatpak")
                 .arg("override")

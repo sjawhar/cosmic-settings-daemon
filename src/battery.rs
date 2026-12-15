@@ -1,90 +1,139 @@
-use acpid_plug::AcPlugEvents;
+use futures::FutureExt;
 use notify_rust::Notification;
-use std::time::Instant;
-use std::{path::Path, time::Duration};
-use tokio::sync::mpsc::Sender;
-use tokio::sync::mpsc::{Receiver, error::TryRecvError};
+use std::path::Path;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio_stream::StreamExt;
-use upower_dbus::BatteryLevel;
-use zbus::Connection;
+use upower_zbus::{BatteryLevel, BatteryType, DeviceProxy, UPowerProxy};
+
+pub type OnBatteryFn = Box<dyn Fn(bool) -> Pin<Box<dyn Future<Output = bool>>>>;
 
 // TODO: Add config parameter for changing the preferred sound theme.
 
-pub async fn monitor() {
-    let Ok(ac_plug_events) = acpid_plug::connect().await else {
-        return;
+/// If a battery is detected, begin watching for on_battery events from upower.
+async fn watch_battery_plug_events(
+    conn: &zbus::Connection,
+    upower: &UPowerProxy<'static>,
+) -> (bool, OnBatteryFn) {
+    let line_power_paths = match upower.enumerate_devices().await {
+        Ok(devices) => devices
+            .into_iter()
+            .filter(|device_path| {
+                device_path
+                    .rsplit_once('/')
+                    .is_some_and(|(_, name)| name.starts_with("line_power"))
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
     };
 
-    let ac_plugged = ac_plug_events.plugged();
-    let (ac_plug_tx, ac_plug_rx) = tokio::sync::mpsc::channel(1);
-    tokio::task::spawn_local(ac_plug_monitor(ac_plug_events, ac_plug_tx));
-    low_power_monitor(ac_plugged, ac_plug_rx).await;
-}
+    let mut line_power_devices = Vec::new();
+    for path in line_power_paths {
+        if let Ok(device) = DeviceProxy::new(conn, path).await {
+            line_power_devices.push(device);
+        }
+    }
 
-/// Watch AC plug events and emit sounds on plug event changes.
-pub async fn ac_plug_monitor(
-    mut ac_plug_events: AcPlugEvents,
-    ac_plug_tx: Sender<acpid_plug::Event>,
-) {
-    if let Some(Ok(event)) = ac_plug_events.next().await {
-        let _res = ac_plug_tx.send(event).await;
+    if line_power_devices.is_empty() {
+        return (
+            false,
+            Box::new(|_on_battery: bool| futures::future::pending::<bool>().boxed()),
+        );
+    }
 
-        // Use a tokio watch channel to debounce the ac plug events.
-        let (tx, mut rx) = tokio::sync::watch::channel(event);
+    let is_on_battery = !any_line_power_online(&line_power_devices).await;
 
-        tokio::task::spawn_local(async move {
-            while let Some(Ok(event)) = ac_plug_events.next().await {
-                if tx.send(event).is_err() {
+    let mut online_changes = futures::stream::SelectAll::new();
+    for device in &line_power_devices {
+        online_changes.push(device.receive_online_changed().await);
+    }
+
+    let (battery_plugged_tx, battery_plugged_rx) = tokio::sync::watch::channel(is_on_battery);
+    tokio::task::spawn_local(async move {
+        let mut debounce_task: Option<tokio::task::JoinHandle<bool>> = None;
+        loop {
+            if online_changes.next().await.is_none() {
+                continue;
+            }
+
+            let on_battery = !any_line_power_online(&line_power_devices).await;
+
+            // Cancel pending message-sending task if it is still waiting.
+            if let Some(task) = debounce_task.take() {
+                task.abort();
+
+                // Break from this task if there was an error sending a message.
+                if let Ok(true) = task.await {
                     break;
                 }
             }
-        });
 
-        // Listen for changes to the AC plug state.
-        while let Ok(()) = rx.changed().await {
-            let _res = ac_plug_tx.send(*rx.borrow_and_update()).await;
-
-            // Wait at least 500 ms before checking for another change.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Delay message-sending with a task that waits 500ms before sending.
+            let battery_plugged_tx = battery_plugged_tx.clone();
+            debounce_task = Some(tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                battery_plugged_tx.send(on_battery).is_err()
+            }));
         }
-    }
+    });
+
+    let watch_fn: OnBatteryFn = Box::new(move |on_battery: bool| {
+        let mut battery_plugged_rx = battery_plugged_rx.clone();
+        Box::pin(async move {
+            _ = battery_plugged_rx.wait_for(|&v| v != on_battery).await;
+            *battery_plugged_rx.borrow_and_update()
+        })
+    });
+
+    (is_on_battery, watch_fn)
 }
 
-pub async fn low_power_monitor(mut ac_plugged: bool, mut ac_plug_rx: Receiver<acpid_plug::Event>) {
-    let Ok(conn) = Connection::system().await else {
+/// Whether any line power device reports being online.
+async fn any_line_power_online(devices: &[DeviceProxy<'static>]) -> bool {
+    for device in devices {
+        if let Ok(true) = device.online().await {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub async fn low_power_monitor() {
+    let Some(conn) = crate::utils::zbus_system_connection().await else {
         return;
     };
 
-    let Ok(upower) = upower_dbus::UPowerProxy::new(&conn).await else {
+    let Ok(upower) = UPowerProxy::new(&conn).await else {
         return;
     };
 
     let Ok(device) = upower.get_display_device().await else {
         return;
     };
+    if !matches!(device.type_().await, Ok(BatteryType::Battery)) {
+        return;
+    }
 
     let mut current_battery = BatteryLevel::Full;
     let mut last_critical_notification = Instant::now();
     let mut last_low_notification = last_critical_notification;
     let mut percent_changed_stream = device.receive_percentage_changed().await;
+    let (mut is_on_battery, battery_plug_watch) = watch_battery_plug_events(&conn, &upower).await;
 
     let (nag_tx, nag_rx) = tokio::sync::mpsc::channel(1);
-
     tokio::task::spawn_local(critical_battery_nag(nag_rx));
 
     loop {
         tokio::select! {
-            event = ac_plug_rx.recv() => {
-                let Some(event) = event else {
-                    break
-                };
-
-                ac_plugged = event == acpid_plug::Event::Plugged;
-
-                on_ac_plug(event, current_battery);
+            _ = battery_plug_watch(is_on_battery) => {
+                is_on_battery = !is_on_battery;
+                on_ac_plug(!is_on_battery, current_battery);
 
                 if BatteryLevel::Critical == current_battery {
-                    let _res = nag_tx.send(!ac_plugged).await;
+                    let _res = nag_tx.send(is_on_battery).await;
                 }
             },
 
@@ -101,7 +150,7 @@ pub async fn low_power_monitor(mut ac_plugged: bool, mut ac_plug_rx: Receiver<ac
                             }
 
                             current_battery = BatteryLevel::Critical;
-                            let _res = nag_tx.send(!ac_plugged).await;
+                            let _res = nag_tx.send(is_on_battery).await;
 
                             let now = Instant::now();
                             if now.duration_since(last_critical_notification) > Duration::from_secs(30) {
@@ -139,7 +188,6 @@ pub async fn low_power_monitor(mut ac_plugged: bool, mut ac_plug_rx: Receiver<ac
                                     .show_async()
                                     .await;
                             }
-
                         }
 
                         100.0 => {
@@ -186,8 +234,8 @@ async fn critical_battery_nag(mut watch: Receiver<bool>) {
 }
 
 /// Play a power plug sound on an AC plug event.
-fn on_ac_plug(event: acpid_plug::Event, battery_level: BatteryLevel) {
-    let (theme, sound) = if matches!(event, acpid_plug::Event::Plugged) {
+fn on_ac_plug(is_plugged: bool, battery_level: BatteryLevel) {
+    let (theme, sound) = if is_plugged {
         ("freedesktop", "power-plug")
     } else if Path::new("/usr/share/sounds/Pop/").exists()
         && matches!(battery_level, BatteryLevel::Low | BatteryLevel::Critical)
